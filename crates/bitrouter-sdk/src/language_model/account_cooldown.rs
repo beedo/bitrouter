@@ -3,7 +3,7 @@
 //! A multi-account provider expands into one routing target per account, and
 //! the fallback chain walks them in order. Without memory, an account whose
 //! subscription quota is exhausted (429 / 402) or whose credential is broken
-//! (401) is retried first on *every* request, paying a failed upstream
+//! (401) or whose host is unreachable is retried first on *every* request, paying a failed upstream
 //! round trip each time. [`AccountCooldowns`] remembers such accounts until
 //! their `Retry-After` (or a default) elapses and moves them to the end of the
 //! chain. Nothing is ever dropped: when every account is cooling the full chain
@@ -15,6 +15,11 @@ use std::time::{Duration, Instant};
 
 use crate::error::BitrouterError;
 use crate::language_model::types::RoutingTarget;
+
+/// Cooldown for an account whose host refused the connection: short, because
+/// the host may come back quickly, but long enough to stop paying a failed
+/// connect on every request while it is down.
+pub const UNREACHABLE_COOLDOWN_SECS: u64 = 60;
 
 /// Process-wide cooldown table keyed by `(provider, account_label)`.
 #[derive(Debug)]
@@ -97,6 +102,7 @@ pub fn cooldown_worthy(err: &BitrouterError) -> Option<Option<u64>> {
         // credential is genuinely dead. 403 is often request-shaped (model
         // access, region, challenge page) and must not demote the account.
         BitrouterError::Upstream { status: 401, .. } => Some(None),
+        BitrouterError::UpstreamUnavailable => Some(Some(UNREACHABLE_COOLDOWN_SECS)),
         _ => None,
     }
 }
@@ -224,5 +230,10 @@ mod tests {
             None
         );
         assert_eq!(cooldown_worthy(&BitrouterError::UpstreamTimeout), None);
+        assert_eq!(
+            cooldown_worthy(&BitrouterError::UpstreamUnavailable),
+            Some(Some(UNREACHABLE_COOLDOWN_SECS)),
+            "an unreachable host (connection refused) cools briefly"
+        );
     }
 }

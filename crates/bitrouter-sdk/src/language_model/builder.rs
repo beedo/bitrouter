@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{BitrouterError, Result};
+use crate::language_model::account_cooldown::AccountCooldowns;
 use crate::language_model::executor::Executor;
 use crate::language_model::hooks::{
     ExecutionHook, ObserveHook, PreRequestHook, RouteHook, StreamHook,
@@ -13,7 +14,6 @@ use crate::language_model::hooks::{
 use crate::language_model::pipeline::{DEFAULT_KEEPALIVE, Pipeline};
 use crate::language_model::request_checks::RequestCheckerRunner;
 use crate::language_model::routing::ModelSelector;
-use crate::language_model::account_cooldown::AccountCooldowns;
 use crate::language_model::routing::{DefaultFallbackPolicy, FallbackPolicy, RoutingTable};
 use crate::language_model::server_tools::loop_controller::ServerToolLoop;
 use crate::language_model::settlement::{RequiredFinalizer, SettlementRecorder};
@@ -104,9 +104,6 @@ impl PipelineBuilder {
         self
     }
 
-    /// Set the delay schedule used before advancing after retryable upstream
-    /// failures. The last delay repeats when the fallback chain is longer than
-    /// the schedule. Empty (the default) keeps fallback immediate.
     /// Share or override the per-account cooldown table (defaults: 300 s
     /// without `Retry-After`, clamped to 6 h).
     pub fn account_cooldowns(&mut self, cooldowns: Arc<AccountCooldowns>) -> &mut Self {
@@ -114,6 +111,9 @@ impl PipelineBuilder {
         self
     }
 
+    /// Set the delay schedule used before advancing after retryable upstream
+    /// failures. The last delay repeats when the fallback chain is longer than
+    /// the schedule. Empty (the default) keeps fallback immediate.
     pub fn fallback_backoff(&mut self, schedule: impl IntoIterator<Item = Duration>) -> &mut Self {
         self.fallback_backoff = schedule.into_iter().collect();
         self

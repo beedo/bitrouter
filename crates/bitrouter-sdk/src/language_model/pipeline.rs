@@ -1246,7 +1246,6 @@ impl Pipeline {
         ctx: &PipelineContext,
     ) -> Result<ExecutionResult> {
         let mut errors = Vec::new();
-        let chain = self.account_cooldowns.order(chain, Instant::now());
         for (attempt_index, target) in chain.iter().enumerate() {
             self.wait_before_fallback(attempt_index).await;
             self.observe_hop_start(ctx, target).await;
@@ -1295,7 +1294,6 @@ impl Pipeline {
         ctx: &PipelineContext,
     ) -> Result<StreamingExecution> {
         let mut errors = Vec::new();
-        let chain = self.account_cooldowns.order(chain, Instant::now());
         for (attempt_index, target) in chain.iter().enumerate() {
             self.wait_before_fallback(attempt_index).await;
             let provider_started_at = Instant::now();

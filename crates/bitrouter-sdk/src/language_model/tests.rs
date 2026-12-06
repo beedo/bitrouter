@@ -5122,12 +5122,23 @@ async fn account_auth_failure_fails_over_and_cools() {
         |_b| {},
     );
 
-    pipeline.execute(request()).await.expect("fails over to account-2");
+    pipeline
+        .execute(request())
+        .await
+        .expect("fails over to account-2");
     assert_eq!(exec.calls("account-1"), 1);
-    assert_eq!(exec.calls("account-2"), 1, "account-2 served the first request");
+    assert_eq!(
+        exec.calls("account-2"),
+        1,
+        "account-2 served the first request"
+    );
 
     pipeline.execute(request()).await.expect("account-2 serves");
-    assert_eq!(exec.calls("account-1"), 1, "cooling account is not retried first");
+    assert_eq!(
+        exec.calls("account-1"),
+        1,
+        "cooling account is not retried first"
+    );
     assert_eq!(exec.calls("account-2"), 2);
 }
 
@@ -5141,7 +5152,11 @@ async fn account_auth_failure_without_accounts_still_fails() {
     );
 
     assert!(pipeline.execute(request()).await.is_err());
-    assert_eq!(exec.calls("b-provider"), 0, "4xx on a plain target keeps Fail semantics");
+    assert_eq!(
+        exec.calls("b-provider"),
+        0,
+        "4xx on a plain target keeps Fail semantics"
+    );
 }
 
 #[tokio::test]
@@ -5186,7 +5201,11 @@ struct TruncateToOneHook;
 
 #[async_trait]
 impl RouteHook for TruncateToOneHook {
-    async fn resolve(&self, chain: &mut Vec<RoutingTarget>, _ctx: &mut PipelineContext) -> Result<()> {
+    async fn resolve(
+        &self,
+        chain: &mut Vec<RoutingTarget>,
+        _ctx: &mut PipelineContext,
+    ) -> Result<()> {
         chain.truncate(1);
         Ok(())
     }

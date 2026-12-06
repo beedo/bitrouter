@@ -624,6 +624,23 @@ fn validate_continuation_authority(
 /// timeout — rather than a generic 502, so status codes and metrics stay
 /// truthful once streaming has started. Non-timeout errors (parse / decode /
 /// other transport) keep the 502 mapping and carry the message.
+/// Classify a failed upstream send. A refused or unreachable connection is
+/// `UpstreamUnavailable` (the host is down, so a multi-account target can be
+/// cooled briefly); a timeout stays `UpstreamTimeout`; anything else is a
+/// generic 502.
+fn transport_error(error: &reqwest::Error, provider: &str) -> BitrouterError {
+    if error.is_timeout() {
+        BitrouterError::UpstreamTimeout
+    } else if error.is_connect() {
+        BitrouterError::UpstreamUnavailable
+    } else {
+        BitrouterError::Upstream {
+            status: 502,
+            message: format!("request to {provider} failed: {error}"),
+        }
+    }
+}
+
 fn stream_transport_error(is_timeout: bool, display: impl std::fmt::Display) -> BitrouterError {
     if is_timeout {
         BitrouterError::UpstreamTimeout
@@ -1297,14 +1314,7 @@ impl Executor for HttpExecutor {
                 .get(reqwest::header::AUTHORIZATION)
                 .cloned();
             let response = client.execute(request).await.map_err(|error| {
-                let error = if error.is_timeout() {
-                    BitrouterError::UpstreamTimeout
-                } else {
-                    BitrouterError::Upstream {
-                        status: 502,
-                        message: format!("request to {} failed: {error}", target.provider_name),
-                    }
-                };
+                let error = transport_error(&error, &target.provider_name);
                 error_scrubber.scrub_error(error)
             })?;
 
@@ -1408,16 +1418,15 @@ impl Executor for HttpExecutor {
                 .get(reqwest::header::AUTHORIZATION)
                 .cloned();
             let response = client.execute(request).await.map_err(|error| {
-                let error = if error.is_timeout() {
-                    BitrouterError::UpstreamTimeout
-                } else {
-                    BitrouterError::Upstream {
-                        status: 502,
+                let error = match transport_error(&error, &target.provider_name) {
+                    BitrouterError::Upstream { status, .. } => BitrouterError::Upstream {
+                        status,
                         message: format!(
                             "stream request to {} failed: {error}",
                             target.provider_name
                         ),
-                    }
+                    },
+                    other => other,
                 };
                 error_scrubber.scrub_error(error)
             })?;
@@ -2663,5 +2672,28 @@ mod openai_codex_stream_bridge_tests {
         assert_eq!(usage.completion_tokens, 4);
         assert_eq!(usage.reasoning_tokens, 1);
         assert_eq!(usage.origin, UsageOrigin::ProviderReported);
+    }
+}
+
+#[cfg(test)]
+mod transport_error_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connection_refused_maps_to_upstream_unavailable() {
+        // Bind then drop a listener so the port is known-closed.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let err = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("closed port refuses");
+        assert!(matches!(
+            transport_error(&err, "unraid-qwen4"),
+            BitrouterError::UpstreamUnavailable
+        ));
     }
 }

@@ -268,7 +268,9 @@ impl FallbackPolicy for DefaultFallbackPolicy {
             // multi-account provider is that account's fault, not the
             // request's: try the next account. Plain targets, and 403s (often
             // request-shaped), keep the 4xx Fail semantics.
-            BitrouterError::Upstream { status: 401, .. } if attempted.account_label.is_some() => FallbackDecision::TryNext,
+            BitrouterError::Upstream { status: 401, .. } if attempted.account_label.is_some() => {
+                FallbackDecision::TryNext
+            }
             BitrouterError::Upstream { status, .. } if *status >= 500 => FallbackDecision::TryNext,
             BitrouterError::Upstream { status, .. } if *status == 408 || *status == 429 => {
                 FallbackDecision::TryNext
