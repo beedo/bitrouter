@@ -4998,3 +4998,185 @@ async fn server_tool_stream_handshake_failure_still_settles_and_observes_end() {
         ]
     );
 }
+
+// ===== per-account cooldown =====
+
+/// Executor that answers per account label: labels in `failing` return the
+/// paired error, every other target succeeds. Counts calls per label.
+struct AccountScriptExecutor {
+    failing: Vec<(String, BitrouterError)>,
+    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl AccountScriptExecutor {
+    fn new(failing: Vec<(&str, BitrouterError)>) -> Arc<Self> {
+        Arc::new(Self {
+            failing: failing
+                .into_iter()
+                .map(|(l, e)| (l.to_string(), e))
+                .collect(),
+            calls: Default::default(),
+        })
+    }
+
+    fn calls(&self, label: &str) -> usize {
+        *self.calls.lock().unwrap().get(label).unwrap_or(&0)
+    }
+
+    fn record(&self, target: &RoutingTarget) -> Result<()> {
+        let label = target
+            .account_label
+            .clone()
+            .unwrap_or_else(|| target.provider_name.clone());
+        *self.calls.lock().unwrap().entry(label.clone()).or_insert(0) += 1;
+        match self.failing.iter().find(|(l, _)| *l == label) {
+            Some((_, e)) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for AccountScriptExecutor {
+    async fn execute(
+        &self,
+        target: &RoutingTarget,
+        _prompt: &Prompt,
+        _ctx: &PipelineContext,
+    ) -> Result<ExecutionResult> {
+        self.record(target)?;
+        Ok(ExecutionResult {
+            provider_id: target.provider_name.clone(),
+            model_id: target.service_id.clone(),
+            account_label: target.account_label.clone(),
+            result: GenerateResult {
+                content: vec![Content::Text {
+                    text: "ok".into(),
+                    provider_metadata: Default::default(),
+                }],
+                usage: None,
+                finish_reason: Some(FinishReason::Stop),
+                response_id: None,
+                stop_details: None,
+                provider_metadata: Default::default(),
+            },
+            request_duration_ms: 1,
+            upstream_duration_ms: Some(1),
+            server_tool_calls: Vec::new(),
+        })
+    }
+
+    async fn execute_stream(
+        &self,
+        target: &RoutingTarget,
+        _prompt: &Prompt,
+        _ctx: &PipelineContext,
+    ) -> Result<StreamPartStream> {
+        self.record(target)?;
+        let parts = vec![
+            StreamPart::TextDelta { text: "ok".into() },
+            StreamPart::Finish {
+                reason: FinishReason::Stop,
+            },
+        ];
+        Ok(Box::pin(futures::stream::iter(parts.into_iter().map(Ok))))
+    }
+}
+
+fn account_table(provider: &str, labels: &[&str]) -> Arc<StaticRoutingTable> {
+    let rt = Arc::new(StaticRoutingTable::new());
+    rt.insert(
+        "test-model",
+        labels
+            .iter()
+            .map(|l| {
+                let mut t = target(provider);
+                t.account_label = Some((*l).to_string());
+                t
+            })
+            .collect(),
+    );
+    rt
+}
+
+fn rate_limited(retry_after: Option<u64>) -> BitrouterError {
+    BitrouterError::UpstreamRateLimited {
+        retry_after,
+        detail: None,
+    }
+}
+
+fn unauthorized() -> BitrouterError {
+    BitrouterError::Upstream {
+        status: 401,
+        message: "upstream authentication failed".into(),
+    }
+}
+
+#[tokio::test]
+async fn account_auth_failure_fails_over_and_cools() {
+    let exec = AccountScriptExecutor::new(vec![("account-1", unauthorized())]);
+    let pipeline = pipeline_with(
+        account_table("codex", &["account-1", "account-2"]),
+        exec.clone(),
+        |_b| {},
+    );
+
+    pipeline.execute(request()).await.expect("fails over to account-2");
+    assert_eq!(exec.calls("account-1"), 1);
+    assert_eq!(exec.calls("account-2"), 1, "account-2 served the first request");
+
+    pipeline.execute(request()).await.expect("account-2 serves");
+    assert_eq!(exec.calls("account-1"), 1, "cooling account is not retried first");
+    assert_eq!(exec.calls("account-2"), 2);
+}
+
+#[tokio::test]
+async fn account_auth_failure_without_accounts_still_fails() {
+    let exec = AccountScriptExecutor::new(vec![("a-provider", unauthorized())]);
+    let pipeline = pipeline_with(
+        routing_table(&["a-provider", "b-provider"]),
+        exec.clone(),
+        |_b| {},
+    );
+
+    assert!(pipeline.execute(request()).await.is_err());
+    assert_eq!(exec.calls("b-provider"), 0, "4xx on a plain target keeps Fail semantics");
+}
+
+#[tokio::test]
+async fn rate_limited_account_is_skipped_on_next_request() {
+    let exec = AccountScriptExecutor::new(vec![("account-1", rate_limited(Some(120)))]);
+    let pipeline = pipeline_with(
+        account_table("codex", &["account-1", "account-2"]),
+        exec.clone(),
+        |_b| {},
+    );
+
+    pipeline.execute(request()).await.expect("first");
+    pipeline.execute(request()).await.expect("second");
+    assert_eq!(exec.calls("account-1"), 1);
+    assert_eq!(exec.calls("account-2"), 2);
+}
+
+#[tokio::test]
+async fn stream_fallback_skips_cooling_account() {
+    let exec = AccountScriptExecutor::new(vec![("account-1", rate_limited(Some(120)))]);
+    let pipeline = pipeline_with(
+        account_table("codex", &["account-1", "account-2"]),
+        exec.clone(),
+        |_b| {},
+    );
+
+    for _ in 0..2 {
+        let stream = pipeline
+            .clone()
+            .execute_stream(stream_request())
+            .await
+            .expect("stream starts");
+        let parts = collect_stream(stream).await;
+        assert!(parts.iter().all(|p| p.is_ok()));
+    }
+    assert_eq!(exec.calls("account-1"), 1);
+    assert_eq!(exec.calls("account-2"), 2);
+}

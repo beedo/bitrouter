@@ -293,6 +293,9 @@ pub struct Pipeline {
     pub(crate) observe_hooks: Vec<Arc<dyn ObserveHook>>,
     pub(crate) routing_table: Arc<dyn RoutingTable>,
     pub(crate) fallback_policy: Arc<dyn FallbackPolicy>,
+    /// Accounts of multi-account providers that recently hit quota or auth
+    /// failures; they are moved to the end of each fallback chain.
+    pub(crate) account_cooldowns: Arc<crate::language_model::account_cooldown::AccountCooldowns>,
     pub(crate) executor: Arc<dyn Executor>,
     /// When set, non-streaming execution runs through the server-side tool loop
     /// (`server_tools`): router tools are injected, the model's calls to them
@@ -1239,6 +1242,7 @@ impl Pipeline {
         ctx: &PipelineContext,
     ) -> Result<ExecutionResult> {
         let mut errors = Vec::new();
+        let chain = self.account_cooldowns.order(chain, Instant::now());
         for (attempt_index, target) in chain.iter().enumerate() {
             self.wait_before_fallback(attempt_index).await;
             self.observe_hop_start(ctx, target).await;
@@ -1263,9 +1267,11 @@ impl Pipeline {
                 }
                 Err(e) => match self.classify_failure(ctx, &e, target).await {
                     FallbackDecision::TryNext => {
+                        self.cool_account(target, &e);
                         tracing::warn!(
                             provider = %target.provider_name,
                             model = %target.service_id,
+                            account = target.account_label.as_deref().unwrap_or("-"),
                             error = %e,
                             "upstream route candidate failed"
                         );
@@ -1285,6 +1291,7 @@ impl Pipeline {
         ctx: &PipelineContext,
     ) -> Result<StreamingExecution> {
         let mut errors = Vec::new();
+        let chain = self.account_cooldowns.order(chain, Instant::now());
         for (attempt_index, target) in chain.iter().enumerate() {
             self.wait_before_fallback(attempt_index).await;
             let provider_started_at = Instant::now();
@@ -1324,9 +1331,11 @@ impl Pipeline {
                 }
                 Err(e) => match self.classify_failure(ctx, &e, target).await {
                     FallbackDecision::TryNext => {
+                        self.cool_account(target, &e);
                         tracing::warn!(
                             provider = %target.provider_name,
                             model = %target.service_id,
+                            account = target.account_label.as_deref().unwrap_or("-"),
                             error = %e,
                             "upstream streaming route candidate failed"
                         );
@@ -1338,6 +1347,23 @@ impl Pipeline {
             }
         }
         Err(aggregate_fallback_errors(errors))
+    }
+
+    /// Put an account on cooldown after a quota, credit or credential failure.
+    fn cool_account(&self, target: &RoutingTarget, err: &BitrouterError) {
+        if let (Some(label), Some(retry_after)) = (
+            target.account_label.as_deref(),
+            crate::language_model::account_cooldown::cooldown_worthy(err),
+        ) {
+            self.account_cooldowns
+                .mark(&target.provider_name, label, retry_after, Instant::now());
+            tracing::info!(
+                provider = %target.provider_name,
+                account = label,
+                retry_after_secs = ?retry_after,
+                "account cooling down"
+            );
+        }
     }
 
     async fn wait_before_fallback(&self, attempt_index: usize) {

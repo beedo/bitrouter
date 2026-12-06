@@ -61,6 +61,7 @@
 //! (compile-time error). Cross-cutting reuse goes through crate-root library
 //! code, never a shared trait.
 
+pub mod account_cooldown;
 pub mod auth;
 pub mod builder;
 pub mod context;

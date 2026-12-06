@@ -13,6 +13,7 @@ use crate::language_model::hooks::{
 use crate::language_model::pipeline::{DEFAULT_KEEPALIVE, Pipeline};
 use crate::language_model::request_checks::RequestCheckerRunner;
 use crate::language_model::routing::ModelSelector;
+use crate::language_model::account_cooldown::AccountCooldowns;
 use crate::language_model::routing::{DefaultFallbackPolicy, FallbackPolicy, RoutingTable};
 use crate::language_model::server_tools::loop_controller::ServerToolLoop;
 use crate::language_model::settlement::{RequiredFinalizer, SettlementRecorder};
@@ -38,7 +39,13 @@ pub struct PipelineBuilder {
     keepalive_interval: Duration,
     fallback_backoff: Vec<Duration>,
     request_checker_runner: Option<Arc<dyn RequestCheckerRunner>>,
+    account_cooldowns: Option<Arc<AccountCooldowns>>,
 }
+
+/// Cooldown for an account that failed without a `Retry-After`.
+const DEFAULT_ACCOUNT_COOLDOWN: Duration = Duration::from_secs(300);
+/// Upper bound on any account cooldown.
+const MAX_ACCOUNT_COOLDOWN: Duration = Duration::from_secs(21_600);
 
 impl PipelineBuilder {
     /// A fresh builder with default keepalive interval.
@@ -61,6 +68,7 @@ impl PipelineBuilder {
             keepalive_interval: DEFAULT_KEEPALIVE,
             fallback_backoff: Vec::new(),
             request_checker_runner: None,
+            account_cooldowns: None,
         }
     }
 
@@ -99,6 +107,13 @@ impl PipelineBuilder {
     /// Set the delay schedule used before advancing after retryable upstream
     /// failures. The last delay repeats when the fallback chain is longer than
     /// the schedule. Empty (the default) keeps fallback immediate.
+    /// Share or override the per-account cooldown table (defaults: 300 s
+    /// without `Retry-After`, clamped to 6 h).
+    pub fn account_cooldowns(&mut self, cooldowns: Arc<AccountCooldowns>) -> &mut Self {
+        self.account_cooldowns = Some(cooldowns);
+        self
+    }
+
     pub fn fallback_backoff(&mut self, schedule: impl IntoIterator<Item = Duration>) -> &mut Self {
         self.fallback_backoff = schedule.into_iter().collect();
         self
@@ -239,6 +254,12 @@ impl PipelineBuilder {
             pending_settlements: Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
             detached_executions: tokio_util::task::TaskTracker::new(),
             request_checker_runner: self.request_checker_runner,
+            account_cooldowns: self.account_cooldowns.unwrap_or_else(|| {
+                Arc::new(AccountCooldowns::new(
+                    DEFAULT_ACCOUNT_COOLDOWN,
+                    MAX_ACCOUNT_COOLDOWN,
+                ))
+            }),
         })
     }
 }

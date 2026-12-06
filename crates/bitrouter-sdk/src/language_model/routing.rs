@@ -262,8 +262,14 @@ pub trait FallbackPolicy: Send + Sync {
 pub struct DefaultFallbackPolicy;
 
 impl FallbackPolicy for DefaultFallbackPolicy {
-    fn classify(&self, err: &BitrouterError, _attempted: &RoutingTarget) -> FallbackDecision {
+    fn classify(&self, err: &BitrouterError, attempted: &RoutingTarget) -> FallbackDecision {
         match err {
+            // A rejected credential on one account of a multi-account
+            // provider is that account's fault, not the request's: try the
+            // next account. Plain targets keep the 4xx Fail semantics.
+            BitrouterError::Upstream {
+                status: 401 | 403, ..
+            } if attempted.account_label.is_some() => FallbackDecision::TryNext,
             BitrouterError::Upstream { status, .. } if *status >= 500 => FallbackDecision::TryNext,
             BitrouterError::Upstream { status, .. } if *status == 408 || *status == 429 => {
                 FallbackDecision::TryNext
