@@ -1221,6 +1221,10 @@ impl Pipeline {
             .routing_table
             .route_resolved(ctx.model(), &prefs, ctx.caller())
             .await?;
+        // Demote cooling accounts before route hooks run: a hook that pins the
+        // request to one target (predictive single-target dispatch) must pick
+        // the first account that is not cooling, not the configured primary.
+        let mut chain = self.account_cooldowns.order(&chain, Instant::now());
         for hook in &self.route_hooks {
             hook.resolve(&mut chain, ctx).await?;
         }

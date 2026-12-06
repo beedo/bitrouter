@@ -264,12 +264,11 @@ pub struct DefaultFallbackPolicy;
 impl FallbackPolicy for DefaultFallbackPolicy {
     fn classify(&self, err: &BitrouterError, attempted: &RoutingTarget) -> FallbackDecision {
         match err {
-            // A rejected credential on one account of a multi-account
-            // provider is that account's fault, not the request's: try the
-            // next account. Plain targets keep the 4xx Fail semantics.
-            BitrouterError::Upstream {
-                status: 401 | 403, ..
-            } if attempted.account_label.is_some() => FallbackDecision::TryNext,
+            // A rejected credential (401, after refresh) on one account of a
+            // multi-account provider is that account's fault, not the
+            // request's: try the next account. Plain targets, and 403s (often
+            // request-shaped), keep the 4xx Fail semantics.
+            BitrouterError::Upstream { status: 401, .. } if attempted.account_label.is_some() => FallbackDecision::TryNext,
             BitrouterError::Upstream { status, .. } if *status >= 500 => FallbackDecision::TryNext,
             BitrouterError::Upstream { status, .. } if *status == 408 || *status == 429 => {
                 FallbackDecision::TryNext

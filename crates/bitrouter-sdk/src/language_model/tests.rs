@@ -5180,3 +5180,58 @@ async fn stream_fallback_skips_cooling_account() {
     assert_eq!(exec.calls("account-1"), 1);
     assert_eq!(exec.calls("account-2"), 2);
 }
+
+/// Mirrors the app's predictive single-target hook: dispatch to chain[0] only.
+struct TruncateToOneHook;
+
+#[async_trait]
+impl RouteHook for TruncateToOneHook {
+    async fn resolve(&self, chain: &mut Vec<RoutingTarget>, _ctx: &mut PipelineContext) -> Result<()> {
+        chain.truncate(1);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn single_target_route_hook_picks_first_non_cooling_account() {
+    let exec = AccountScriptExecutor::new(vec![("account-1", rate_limited(Some(120)))]);
+    let pipeline = pipeline_with(
+        account_table("codex", &["account-1", "account-2"]),
+        exec.clone(),
+        |b| {
+            b.route_hook(TruncateToOneHook);
+        },
+    );
+
+    assert!(
+        pipeline.execute(request()).await.is_err(),
+        "single-target dispatch has no in-request fallback"
+    );
+    pipeline
+        .execute(request())
+        .await
+        .expect("cooling account-1 is skipped; account-2 is the single target");
+    assert_eq!(exec.calls("account-1"), 1);
+    assert_eq!(exec.calls("account-2"), 1);
+}
+
+#[tokio::test]
+async fn account_403_does_not_fail_over_or_cool() {
+    let exec = AccountScriptExecutor::new(vec![(
+        "account-1",
+        BitrouterError::Upstream {
+            status: 403,
+            message: "model not available on this plan".into(),
+        },
+    )]);
+    let pipeline = pipeline_with(
+        account_table("codex", &["account-1", "account-2"]),
+        exec.clone(),
+        |_b| {},
+    );
+
+    assert!(pipeline.execute(request()).await.is_err());
+    assert!(pipeline.execute(request()).await.is_err());
+    assert_eq!(exec.calls("account-1"), 2, "403 does not cool the account");
+    assert_eq!(exec.calls("account-2"), 0, "403 keeps 4xx Fail semantics");
+}

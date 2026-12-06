@@ -3,7 +3,7 @@
 //! A multi-account provider expands into one routing target per account, and
 //! the fallback chain walks them in order. Without memory, an account whose
 //! subscription quota is exhausted (429 / 402) or whose credential is broken
-//! (401 / 403) is retried first on *every* request, paying a failed upstream
+//! (401) is retried first on *every* request, paying a failed upstream
 //! round trip each time. [`AccountCooldowns`] remembers such accounts until
 //! their `Retry-After` (or a default) elapses and moves them to the end of the
 //! chain. Nothing is ever dropped: when every account is cooling the full chain
@@ -87,15 +87,16 @@ impl AccountCooldowns {
 
 /// `Some(retry_after)` when `err` means this *account* should cool down:
 /// quota / rate limit (429), credit exhaustion (402), or a rejected
-/// credential (401 / 403). `None` for transient or request-shaped errors.
+/// credential (401). `None` for transient or request-shaped errors.
 pub fn cooldown_worthy(err: &BitrouterError) -> Option<Option<u64>> {
     match err {
         BitrouterError::UpstreamRateLimited { retry_after, .. } => Some(*retry_after),
         BitrouterError::UpstreamPaymentRequired { .. } => Some(None),
         BitrouterError::Upstream { status: 429, .. } => Some(None),
-        BitrouterError::Upstream {
-            status: 401 | 403, ..
-        } => Some(None),
+        // 401 only: it arrives after the executor's refresh-on-401 retry, so the
+        // credential is genuinely dead. 403 is often request-shaped (model
+        // access, region, challenge page) and must not demote the account.
+        BitrouterError::Upstream { status: 401, .. } => Some(None),
         _ => None,
     }
 }
@@ -212,7 +213,8 @@ mod tests {
                 status: 403,
                 message: "x".into()
             }),
-            Some(None)
+            None,
+            "403 is often request-shaped (model access, region); never cool an account on it"
         );
         assert_eq!(
             cooldown_worthy(&BitrouterError::Upstream {
