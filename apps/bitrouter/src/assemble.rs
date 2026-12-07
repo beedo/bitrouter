@@ -847,6 +847,8 @@ async fn assemble_app(
     let db_for_mcp_auth = db.clone();
     let acp_runtime_for_session = Arc::clone(&acp_runtime);
     let request_checks_for_pipeline = request_checks.clone();
+    let predictive_single_target =
+        crate::policy_lock::PredictiveSingleTargetRouteHook::from_config(&config);
     let app = App::builder()
         .skip_auth(config.server.skip_auth)
         .metrics_renderer(metrics_renderer)
@@ -863,7 +865,7 @@ async fn assemble_app(
             );
             lm.model_selector(policy_runtime_for_selector);
             lm.route_hook(continuation_for_route);
-            lm.route_hook(crate::policy_lock::PredictiveSingleTargetRouteHook);
+            lm.route_hook(predictive_single_target);
             lm.route_hook(evolution_for_hooks.clone());
             lm.required_finalizer(continuation_for_finalization);
             // Server-tool declaration capture runs first and is pure

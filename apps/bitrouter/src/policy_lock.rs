@@ -667,8 +667,15 @@ fn validate_progress_guard(
         )
     }
     for phase in &guard.sticky_low_stakes_phases {
-        if !["orchestrate", "implement", "mechanical", "verify", "finalize", "unknown"]
-            .contains(&phase.as_str())
+        if ![
+            "orchestrate",
+            "implement",
+            "mechanical",
+            "verify",
+            "finalize",
+            "unknown",
+        ]
+        .contains(&phase.as_str())
         {
             anyhow::bail!(
                 "policy '{policy_name}' progress_guard sticky_low_stakes_phases has unknown phase '{phase}'"
@@ -3078,12 +3085,47 @@ pub struct PolicyRuntime {
 #[derive(Debug)]
 struct PredictiveSingleTargetDispatch;
 
+/// Provider tag declaring that a failed attempt on this provider can never
+/// incur a charge (a self-hosted model, for example). See
+/// [`PredictiveSingleTargetRouteHook`].
+pub(crate) const NO_CHARGE_PROVIDER_TAG: &str = "no-charge";
+
 /// Prevent a predictive named-policy decision from inheriting the SDK's
 /// generic cross-account fallback chain. Without an authoritative proof that a
 /// failed provider accepted no generation and incurred no charge, a semantic
-/// request may be dispatched to exactly one physical target.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PredictiveSingleTargetRouteHook;
+/// request may be dispatched to at most one chargeable physical target.
+///
+/// Providers tagged [`NO_CHARGE_PROVIDER_TAG`] are that proof: a failure there
+/// (for example a timeout while a single-slot local model is busy) costs
+/// nothing, so the chain keeps its leading no-charge targets plus the first
+/// chargeable one. A chain that starts with a chargeable target is still cut
+/// to that one target.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PredictiveSingleTargetRouteHook {
+    no_charge_providers: Arc<BTreeSet<String>>,
+}
+
+impl PredictiveSingleTargetRouteHook {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        let no_charge_providers = config
+            .providers
+            .iter()
+            .filter(|(_, provider)| provider.tags.iter().any(|t| t == NO_CHARGE_PROVIDER_TAG))
+            .map(|(name, _)| name.clone())
+            .collect();
+        Self {
+            no_charge_providers: Arc::new(no_charge_providers),
+        }
+    }
+
+    fn dispatch_len(&self, chain: &[RoutingTarget]) -> usize {
+        let leading_no_charge = chain
+            .iter()
+            .take_while(|target| self.no_charge_providers.contains(&target.provider_name))
+            .count();
+        (leading_no_charge + 1).min(chain.len())
+    }
+}
 
 #[async_trait::async_trait]
 impl RouteHook for PredictiveSingleTargetRouteHook {
@@ -3093,7 +3135,8 @@ impl RouteHook for PredictiveSingleTargetRouteHook {
         ctx: &mut PipelineContext,
     ) -> bitrouter_sdk::Result<()> {
         if ctx.extension::<PredictiveSingleTargetDispatch>().is_some() {
-            chain.truncate(1);
+            let keep = self.dispatch_len(chain);
+            chain.truncate(keep);
         }
         Ok(())
     }
@@ -3513,6 +3556,140 @@ pub struct PolicyRuntimeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod predictive_single_target {
+        use super::super::{PredictiveSingleTargetDispatch, PredictiveSingleTargetRouteHook};
+        use bitrouter_sdk::caller::CallerContext;
+        use bitrouter_sdk::language_model::types::ApiProtocol;
+        use bitrouter_sdk::language_model::{
+            GenerationParams, Message, PipelineContext, PipelineRequest, Prompt, Role, RouteHook,
+            RoutingTarget,
+        };
+        use std::sync::Arc;
+
+        fn target(provider: &str) -> RoutingTarget {
+            RoutingTarget {
+                provider_name: provider.into(),
+                service_id: format!("{provider}-model"),
+                api_base: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                api_protocol: ApiProtocol::ChatCompletions,
+                chat_token_limit_field: None,
+                chat_supports_store: None,
+                chat_supports_stream_options: None,
+                reasoning_effort: None,
+                account_label: Some("a".into()),
+                api_key_override: None,
+                api_base_override: None,
+                auth_scheme: Default::default(),
+                headers: Vec::new(),
+            }
+        }
+
+        fn context(predictive: bool) -> PipelineContext {
+            let prompt = Prompt {
+                model: "tier-local".into(),
+                system: None,
+                system_provider_metadata: Default::default(),
+                messages: vec![Message::text(Role::User, "hi")],
+                tools: Vec::new(),
+                params: GenerationParams::default(),
+                response_format: None,
+                tool_choice: None,
+                stream: true,
+            };
+            let mut ctx = PipelineContext::new(PipelineRequest::new(
+                "tier-local",
+                CallerContext::local(),
+                prompt,
+            ));
+            if predictive {
+                ctx.insert_extension(Arc::new(PredictiveSingleTargetDispatch));
+            }
+            ctx
+        }
+
+        async fn hook_from_yaml(yaml: &str) -> PredictiveSingleTargetRouteHook {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bitrouter.yaml");
+            tokio::fs::write(&path, yaml).await.unwrap();
+            let config = bitrouter_sdk::config::load(&path).await.unwrap();
+            PredictiveSingleTargetRouteHook::from_config(&config)
+        }
+
+        async fn resolve(
+            hook: &PredictiveSingleTargetRouteHook,
+            providers: &[&str],
+            predictive: bool,
+        ) -> Vec<String> {
+            let mut chain: Vec<_> = providers.iter().map(|p| target(p)).collect();
+            hook.resolve(&mut chain, &mut context(predictive))
+                .await
+                .unwrap();
+            chain.into_iter().map(|t| t.provider_name).collect()
+        }
+
+        const CONFIG: &str = r#"providers:
+  local-a:
+    api_base: http://127.0.0.1:1/v1
+    tags: [no-charge]
+  local-b:
+    api_base: http://127.0.0.1:2/v1
+    tags: [self-hosted, no-charge]
+  cloud:
+    api_base: http://127.0.0.1:3/v1
+    tags: [self-hosted]
+"#;
+
+        #[tokio::test]
+        async fn chargeable_first_target_is_dispatched_alone() {
+            let hook = hook_from_yaml(CONFIG).await;
+            assert_eq!(
+                resolve(&hook, &["cloud", "local-a", "openai"], true).await,
+                ["cloud"]
+            );
+        }
+
+        #[tokio::test]
+        async fn no_charge_targets_keep_fallback_to_first_chargeable_target() {
+            let hook = hook_from_yaml(CONFIG).await;
+            assert_eq!(
+                resolve(&hook, &["local-a", "cloud", "openai"], true).await,
+                ["local-a", "cloud"]
+            );
+            assert_eq!(
+                resolve(&hook, &["local-a", "local-b", "cloud", "openai"], true).await,
+                ["local-a", "local-b", "cloud"]
+            );
+        }
+
+        #[tokio::test]
+        async fn all_no_charge_chain_is_kept_whole() {
+            let hook = hook_from_yaml(CONFIG).await;
+            assert_eq!(
+                resolve(&hook, &["local-a", "local-b"], true).await,
+                ["local-a", "local-b"]
+            );
+        }
+
+        #[tokio::test]
+        async fn untagged_config_keeps_single_target_dispatch() {
+            let hook = PredictiveSingleTargetRouteHook::default();
+            assert_eq!(
+                resolve(&hook, &["local-a", "cloud"], true).await,
+                ["local-a"]
+            );
+        }
+
+        #[tokio::test]
+        async fn non_predictive_requests_keep_the_full_chain() {
+            let hook = hook_from_yaml(CONFIG).await;
+            assert_eq!(
+                resolve(&hook, &["cloud", "local-a", "openai"], false).await,
+                ["cloud", "local-a", "openai"]
+            );
+        }
+    }
 
     #[test]
     fn policy_optimization_state_rejects_malformed_signed_metadata() {
