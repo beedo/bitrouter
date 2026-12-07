@@ -476,7 +476,9 @@ impl AuthApplier for ClaudeCodeAuthApplier {
         // `src/llm/providers/anthropic.ts`.)
         headers_mut.insert(
             reqwest::header::USER_AGENT,
-            HeaderValue::from_static(headers::CLAUDE_CODE_USER_AGENT),
+            HeaderValue::from_str(&headers::claude_code_user_agent()).map_err(|e| {
+                BitrouterError::internal(format!("invalid Claude Code user-agent: {e}"))
+            })?,
         );
         headers_mut.insert(
             HeaderName::from_static("x-app"),
@@ -694,7 +696,7 @@ mod tests {
             headers
                 .get(reqwest::header::USER_AGENT)
                 .and_then(|value| value.to_str().ok()),
-            Some(headers::CLAUDE_CODE_USER_AGENT)
+            Some(headers::claude_code_user_agent().as_str())
         );
         assert_eq!(
             headers.get("x-app").and_then(|value| value.to_str().ok()),
@@ -787,7 +789,7 @@ mod tests {
         assert_eq!(
             h.get(reqwest::header::USER_AGENT)
                 .and_then(|v| v.to_str().ok()),
-            Some(headers::CLAUDE_CODE_USER_AGENT)
+            Some(headers::claude_code_user_agent().as_str())
         );
         assert_eq!(
             h.get("x-app").and_then(|v| v.to_str().ok()),
