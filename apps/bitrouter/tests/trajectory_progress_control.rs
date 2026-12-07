@@ -148,6 +148,7 @@ impl HttpHarness {
                 max_episode_cost_micro_usd: None,
                 hold_for_requests: 2,
                 incomplete_history: IncompleteHistoryAction::Observe,
+                sticky_low_stakes_phases: Default::default(),
             }),
             ..PolicyDefinition::default()
         };
@@ -291,6 +292,7 @@ presets:
                 max_episode_cost_micro_usd: None,
                 hold_for_requests: 2,
                 incomplete_history: IncompleteHistoryAction::Observe,
+                sticky_low_stakes_phases: Default::default(),
             }),
             ..PolicyDefinition::default()
         };

@@ -666,6 +666,15 @@ fn validate_progress_guard(
             "policy '{policy_name}' progress_guard protected_tiers must contain tool_use_tier '{tool_use_tier}'"
         )
     }
+    for phase in &guard.sticky_low_stakes_phases {
+        if !["orchestrate", "implement", "mechanical", "verify", "finalize", "unknown"]
+            .contains(&phase.as_str())
+        {
+            anyhow::bail!(
+                "policy '{policy_name}' progress_guard sticky_low_stakes_phases has unknown phase '{phase}'"
+            )
+        }
+    }
     if guard.hold_for_requests == 0 || guard.hold_for_requests > u32::MAX as u64 {
         anyhow::bail!(
             "policy '{policy_name}' progress_guard hold_for_requests must be in 1..=u32::MAX"
@@ -1243,6 +1252,17 @@ fn guard_fields(guard: Option<&ProgressGuardPolicy>) -> BTreeMap<String, String>
             .to_string(),
         ),
     ]);
+    if !guard.sticky_low_stakes_phases.is_empty() {
+        fields.insert(
+            "progress_guard.sticky_low_stakes_phases".to_string(),
+            guard
+                .sticky_low_stakes_phases
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
     for (field, value) in [
         (
             "progress_guard.max_consecutive_unprotected",
@@ -3843,6 +3863,7 @@ mod tests {
             max_episode_cost_micro_usd: Some(50_000),
             hold_for_requests: 2,
             incomplete_history: crate::trajectory::guard::IncompleteHistoryAction::Observe,
+            sticky_low_stakes_phases: Default::default(),
         }
     }
 
@@ -4177,6 +4198,7 @@ certificates:
             max_episode_cost_micro_usd: Some(5_000),
             hold_for_requests: 2,
             incomplete_history: crate::trajectory::guard::IncompleteHistoryAction::Escalate,
+            sticky_low_stakes_phases: Default::default(),
         });
         guarded.policies.insert("coding".into(), policy);
         let guarded_bytes = deterministic_yaml(&guarded)?;
@@ -4689,6 +4711,7 @@ presets:
             max_episode_cost_micro_usd: None,
             hold_for_requests: 2,
             incomplete_history: crate::trajectory::guard::IncompleteHistoryAction::Observe,
+            sticky_low_stakes_phases: Default::default(),
         });
         let mut lock = PolicyLock::default();
         lock.policies.insert("coding".into(), guarded_definition);

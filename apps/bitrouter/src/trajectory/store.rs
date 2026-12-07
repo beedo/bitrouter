@@ -2150,6 +2150,33 @@ fn build_guarded_route_batch(
     through_start.extend_from_slice(prior_events);
     through_start.push(start.clone());
     let pre_intent_snapshot = reduce(&through_start, &input.policy.protected_tiers)?;
+    // Low-stakes steps keep the episode's current tier (no cache-cold switch);
+    // the guard and tool floor below still apply to the sticky candidate.
+    let known_tiers: std::collections::BTreeSet<String> = input
+        .tool_safe_tiers
+        .iter()
+        .chain(input.policy.protected_tiers.iter())
+        .chain(std::iter::once(&input.policy.escalation_tier))
+        .chain(input.candidate_tier.iter())
+        .cloned()
+        .collect();
+    let sticky_tier = super::guard::sticky_candidate_tier(
+        &input.policy,
+        &input.request_key,
+        prior_events,
+        &known_tiers,
+    );
+    if let Some(tier) = sticky_tier.as_deref()
+        && input.candidate_tier.as_deref() != Some(tier)
+    {
+        tracing::info!(
+            request_key = %input.request_key,
+            static_tier = ?input.candidate_tier,
+            sticky_tier = %tier,
+            "sticky low-stakes route keeps the episode's current tier"
+        );
+    }
+    let candidate_tier = sticky_tier.or_else(|| input.candidate_tier.clone());
     let mut evaluation = evaluate(
         &input.policy,
         ProgressGuardInput {
@@ -2157,7 +2184,7 @@ fn build_guarded_route_batch(
             pre_intent_snapshot: &pre_intent_snapshot,
             correlation_completeness: completeness,
             current_projection: &input.projection,
-            candidate_tier: input.candidate_tier.as_deref(),
+            candidate_tier: candidate_tier.as_deref(),
             policy_digest: &input.policy_digest,
         },
     )?;
@@ -3639,6 +3666,45 @@ mod tests {
             &fourth_input,
         )?;
         assert!(fourth_batch.guard_event.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_low_stakes_requests_keep_the_episode_tier_and_history_stays_valid() -> anyhow::Result<()> {
+        let mut base = guarded_route_input("route-1", "guard-1");
+        base.policy.max_episode_requests = None;
+        base.policy.protected_tiers = BTreeSet::from(["strong".into(), "local".into()]);
+        base.policy.sticky_low_stakes_phases = BTreeSet::from(["mechanical".into(), "finalize".into()]);
+        base.tool_safe_tiers = ["strong", "balanced", "economy", "local"].map(String::from).into();
+        let mut events = Vec::new();
+        let steps = [
+            ("implement", "local", "local"),
+            ("mechanical", "economy", "local"),   // sticky: stays on local
+            ("orchestrate", "strong", "strong"),  // work phase: routes statically
+            ("finalize", "balanced", "strong"),   // sticky: stays on strong
+            ("verify", "local", "local"),
+        ];
+        // (Guarded rows are covered by the guard unit tests; static here.)
+        for (index, (phase, static_tier, expected)) in steps.into_iter().enumerate() {
+            let request = format!("request-{index}");
+            let sequence = u64::try_from(events.len())? + 1;
+            let start = guarded_start(&request, sequence)?;
+            let mut input = base.clone();
+            input.route_event_id = format!("route-{request}");
+            input.guard_event_id = format!("guard-{request}");
+            input.request_key = format!("agent_route/v1|unknown|{phase}|normal");
+            input.candidate_tier = Some(static_tier.into());
+            let batch =
+                build_guarded_route_batch(&events, &start, HistoryCompleteness::Complete, &input)?;
+            assert_eq!(batch.result.intent.selected_tier.as_deref(), Some(expected), "{phase}");
+            events.push(start);
+            events.push(batch.route_event);
+            if let Some(guard) = batch.guard_event {
+                events.push(guard);
+            }
+            // The persisted history must still reduce cleanly after every step.
+            reduce(&events, &base.policy.protected_tiers)?;
+        }
         Ok(())
     }
 
@@ -5722,6 +5788,7 @@ mod tests {
                 max_episode_cost_micro_usd: None,
                 hold_for_requests: 2,
                 incomplete_history: IncompleteHistoryAction::Observe,
+                sticky_low_stakes_phases: Default::default(),
             },
             carries_tools: false,
             tool_use_tier: Some("strong".into()),

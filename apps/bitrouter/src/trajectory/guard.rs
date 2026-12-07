@@ -33,6 +33,48 @@ pub struct ProgressGuardPolicy {
     pub max_episode_cost_micro_usd: Option<u64>,
     pub hold_for_requests: u64,
     pub incomplete_history: IncompleteHistoryAction,
+    /// Route-key phases (the third `agent_route/v1|family|phase|state` field,
+    /// e.g. `mechanical`, `finalize`) whose requests keep the tier the episode
+    /// last selected instead of switching to their static tier. Every model
+    /// switch makes the new model re-read the whole context uncached, so
+    /// low-stakes steps stay where the session already is; work phases
+    /// (orchestrate/implement/verify) and `guarded` states still route
+    /// statically. The guard and tool floor still apply on top. Empty: off.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sticky_low_stakes_phases: BTreeSet<String>,
+}
+
+/// The tier a sticky low-stakes request keeps: the episode's last selected
+/// tier, when `request_key`'s phase is sticky and that tier is one the policy
+/// can still serve (`known_tiers`). In a `guarded` state the request only
+/// stays put when the episode is already on the escalation tier: a struggling
+/// session never stays on, or drops back to, a weaker tier.
+pub(crate) fn sticky_candidate_tier(
+    policy: &ProgressGuardPolicy,
+    request_key: &str,
+    prior_events: &[TrajectoryEvent],
+    known_tiers: &BTreeSet<String>,
+) -> Option<String> {
+    if policy.sticky_low_stakes_phases.is_empty() {
+        return None;
+    }
+    let mut parts = request_key.split('|');
+    let (Some("agent_route/v1"), Some(_family), Some(phase), Some(state)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if !policy.sticky_low_stakes_phases.contains(phase) {
+        return None;
+    }
+    prior_events
+        .iter()
+        .rev()
+        .filter(|event| event.kind == TrajectoryEventKind::RouteIntentRecorded)
+        .find_map(|event| event.evidence.categorical.get("route.selected_tier"))
+        .filter(|tier| known_tiers.contains(*tier))
+        .filter(|tier| state != "guarded" || **tier == policy.escalation_tier)
+        .cloned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +543,7 @@ mod tests {
             max_episode_cost_micro_usd: Some(500),
             hold_for_requests: 2,
             incomplete_history: IncompleteHistoryAction::Observe,
+            sticky_low_stakes_phases: Default::default(),
         }
     }
 
@@ -1237,5 +1280,68 @@ mod tests {
         };
         event.content_digest = event.semantic_digest()?;
         Ok(event)
+    }
+
+    fn sticky_policy() -> ProgressGuardPolicy {
+        let mut policy = policy();
+        policy.escalation_tier = "strong".into();
+        policy.sticky_low_stakes_phases = ["mechanical", "finalize", "unknown"].map(String::from).into();
+        policy
+    }
+
+    fn tiers() -> BTreeSet<String> {
+        ["strong", "balanced", "economy", "local"].map(String::from).into()
+    }
+
+    fn route_selecting(tier: &str) -> Result<TrajectoryEvent> {
+        let mut event = persisted_route(None)?;
+        event
+            .evidence
+            .categorical
+            .insert("route.selected_tier".into(), tier.into());
+        Ok(event)
+    }
+
+    #[test]
+    fn sticky_low_stakes_keeps_the_episodes_last_selected_tier() -> Result<()> {
+        let history = vec![persisted_start()?, route_selecting("strong")?, route_selecting("local")?];
+        let sticky = |key: &str| sticky_candidate_tier(&sticky_policy(), key, &history, &tiers());
+        // Low-stakes phases keep the most recent tier (local), not the first.
+        assert_eq!(sticky("agent_route/v1|unknown|mechanical|normal").as_deref(), Some("local"));
+        assert_eq!(sticky("agent_route/v1|unknown|finalize|context").as_deref(), Some("local"));
+        // Work phases and guarded states route statically.
+        assert_eq!(sticky("agent_route/v1|unknown|implement|normal"), None);
+        assert_eq!(sticky("agent_route/v1|unknown|orchestrate|normal"), None);
+        // Guarded: a session on local doesn't stay there...
+        assert_eq!(sticky("agent_route/v1|unknown|mechanical|guarded"), None);
+        // ...but one already escalated to strong does.
+        let escalated = vec![persisted_start()?, route_selecting("local")?, route_selecting("strong")?];
+        assert_eq!(
+            sticky_candidate_tier(&sticky_policy(), "agent_route/v1|code:review|unknown|guarded", &escalated, &tiers())
+                .as_deref(),
+            Some("strong")
+        );
+        assert_eq!(sticky("not-a-route-key"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_low_stakes_is_off_without_phases_history_or_a_known_tier() -> Result<()> {
+        let key = "agent_route/v1|unknown|mechanical|normal";
+        let history = vec![persisted_start()?, route_selecting("local")?];
+        assert_eq!(sticky_candidate_tier(&policy(), key, &history, &tiers()), None);
+        assert_eq!(sticky_candidate_tier(&sticky_policy(), key, &[persisted_start()?], &tiers()), None);
+        let retired = vec![persisted_start()?, route_selecting("retired-tier")?];
+        assert_eq!(sticky_candidate_tier(&sticky_policy(), key, &retired, &tiers()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_phases_round_trip_and_stay_absent_when_empty() -> Result<()> {
+        let plain = serde_json::to_value(policy())?;
+        assert!(plain.get("sticky_low_stakes_phases").is_none(), "empty field must not change lock digests");
+        let sticky: ProgressGuardPolicy = serde_json::from_value(serde_json::to_value(sticky_policy())?)?;
+        assert_eq!(sticky, sticky_policy());
+        Ok(())
     }
 }

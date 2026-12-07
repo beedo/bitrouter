@@ -1692,6 +1692,7 @@ mod tests {
             max_episode_cost_micro_usd: Some(50_000),
             hold_for_requests: 2,
             incomplete_history: IncompleteHistoryAction::Observe,
+            sticky_low_stakes_phases: Default::default(),
         };
         let mut current = PolicyLock::default();
         let mut definition = policy(None);
