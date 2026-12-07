@@ -31,7 +31,53 @@ pub(crate) fn read_generic_password(service: &str, account: Option<&str>) -> Opt
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(decode_hex_json(trimmed).unwrap_or_else(|| trimmed.to_string()))
+    }
+}
+
+/// `security find-generic-password -w` prints a value as hex when it holds
+/// non-printable bytes (a pretty-printed JSON blob's newlines are enough).
+/// Decode that form back to text, but only when the result is a JSON object
+/// or array, so a genuine hex secret is never rewritten.
+pub(crate) fn decode_hex_json(value: &str) -> Option<String> {
+    if value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = (0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    (trimmed.starts_with('{') || trimmed.starts_with('['))
+        .then(|| serde_json::from_str::<serde_json::Value>(trimmed).is_ok())
+        .filter(|valid| *valid)
+        .map(|_| trimmed.to_string())
+}
+
+#[cfg(test)]
+mod hex_tests {
+    use super::decode_hex_json;
+
+    fn hex(text: &str) -> String {
+        text.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn decodes_hex_encoded_json_from_security() {
+        let pretty = "{\n  \"claudeAiOauth\": {\n    \"accessToken\": \"a\"\n  }\n}\n";
+        let decoded = decode_hex_json(&hex(pretty)).expect("hex JSON decodes");
+        let value: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(value["claudeAiOauth"]["accessToken"], "a");
+    }
+
+    #[test]
+    fn leaves_plain_values_and_hex_secrets_alone() {
+        assert_eq!(decode_hex_json("{\"a\":1}"), None); // already text
+        assert_eq!(decode_hex_json("deadbeefcafe"), None); // hex secret, not JSON
+        assert_eq!(decode_hex_json("abc"), None); // odd length
+        assert_eq!(decode_hex_json(&hex("not json")), None);
     }
 }
 

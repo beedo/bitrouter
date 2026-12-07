@@ -526,7 +526,6 @@ fn body_prompt_cache_key(request: &reqwest::Request) -> Option<String> {
 /// message (tools ride in `input` by now). A caller-supplied key wins.
 fn ensure_prompt_cache_key(obj: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::Value;
-    use std::hash::{Hash, Hasher};
     if obj
         .get("prompt_cache_key")
         .and_then(Value::as_str)
@@ -534,14 +533,19 @@ fn ensure_prompt_cache_key(obj: &mut serde_json::Map<String, serde_json::Value>)
     {
         return;
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    obj.get("instructions")
-        .map(Value::to_string)
-        .unwrap_or_default()
-        .hash(&mut hasher);
+    // FNV-1a: a fixed, documented hash, so the key (and the cache affinity
+    // it buys) survives rebuilds and toolchain updates.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |text: &str| {
+        for byte in text.bytes().chain(std::iter::once(0xff)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&obj.get("instructions").map(Value::to_string).unwrap_or_default());
     if let Some(Value::Array(items)) = obj.get("input") {
         for item in items {
-            item.to_string().hash(&mut hasher);
+            feed(&item.to_string());
             if item.get("role").and_then(Value::as_str) == Some("user") {
                 break;
             }
@@ -549,7 +553,7 @@ fn ensure_prompt_cache_key(obj: &mut serde_json::Map<String, serde_json::Value>)
     }
     obj.insert(
         "prompt_cache_key".to_string(),
-        Value::String(format!("bitrouter-{:016x}", hasher.finish())),
+        Value::String(format!("bitrouter-v1-{hash:016x}")),
     );
 }
 
@@ -1248,7 +1252,7 @@ mod tests {
             None,
         );
         let key = turn1["prompt_cache_key"].as_str().expect("key derived");
-        assert!(key.starts_with("bitrouter-"));
+        assert!(key.starts_with("bitrouter-v1-"));
         assert_eq!(turn1["prompt_cache_key"], turn3["prompt_cache_key"]);
     }
 

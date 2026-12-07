@@ -48,14 +48,18 @@ pub const CLAUDE_CODE_USER_AGENT_ENV: &str = "BITROUTER_CLAUDE_CODE_USER_AGENT";
 /// How long a detected Claude Code version is trusted before re-checking.
 const CLAUDE_VERSION_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Environment override for the `claude` executable used for version detection
+/// (default: `claude` on `PATH`).
+pub const CLAUDE_CODE_BIN_ENV: &str = "BITROUTER_CLAUDE_BIN";
+
 /// The user-agent to send as Claude Code. The subscription endpoint rejects
 /// CLI versions it considers too old, and Claude Code auto-updates, so a
 /// pinned value breaks on its own over time. Resolution order:
 /// 1. `BITROUTER_CLAUDE_CODE_USER_AGENT`, when set and non-empty;
-/// 2. `claude-cli/<version>` from the installed `claude --version`
-///    (re-checked hourly, so a Claude Code update is picked up without a
-///    restart);
-/// 3. [`CLAUDE_CODE_USER_AGENT`].
+/// 2. `claude-cli/<version>` from the installed `claude --version`, detected
+///    on a background thread (never on a request) and re-checked hourly; a
+///    failed check keeps the last detected version;
+/// 3. [`CLAUDE_CODE_USER_AGENT`] until the first detection completes.
 pub fn claude_code_user_agent() -> String {
     if let Ok(value) = std::env::var(CLAUDE_CODE_USER_AGENT_ENV) {
         let value = value.trim();
@@ -63,25 +67,61 @@ pub fn claude_code_user_agent() -> String {
             return value.to_string();
         }
     }
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, String)>> =
-        std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, value)) = cache.as_ref()
-        && at.elapsed() < CLAUDE_VERSION_TTL
-    {
-        return value.clone();
+    struct State {
+        detected: Option<String>,
+        checked_at: Option<std::time::Instant>,
+        refreshing: bool,
     }
-    let value = detect_claude_cli_version()
+    static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
+        detected: None,
+        checked_at: None,
+        refreshing: false,
+    });
+    let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stale = state
+        .checked_at
+        .is_none_or(|at| at.elapsed() >= CLAUDE_VERSION_TTL);
+    if stale && !state.refreshing {
+        state.refreshing = true;
+        let spawned = std::thread::Builder::new()
+            .name("claude-version".into())
+            .spawn(|| {
+                let found = detect_claude_cli_version();
+                let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                match &found {
+                    Some(version) => {
+                        if state.detected.as_deref() != Some(version.as_str()) {
+                            tracing::info!(%version, "Claude Code version detected for the user agent");
+                        }
+                        state.detected = Some(version.clone());
+                    }
+                    None => tracing::warn!(
+                        kept = ?state.detected,
+                        "could not read `claude --version`; keeping the last known user agent"
+                    ),
+                }
+                state.checked_at = Some(std::time::Instant::now());
+                state.refreshing = false;
+            });
+        if spawned.is_err() {
+            state.refreshing = false;
+        }
+    }
+    state
+        .detected
+        .as_ref()
         .map(|version| format!("claude-cli/{version}"))
-        .unwrap_or_else(|| CLAUDE_CODE_USER_AGENT.to_string());
-    *cache = Some((std::time::Instant::now(), value.clone()));
-    value
+        .unwrap_or_else(|| CLAUDE_CODE_USER_AGENT.to_string())
 }
 
 /// The installed Claude Code version (`2.1.337` from `2.1.337 (Claude Code)`),
 /// or `None` when `claude` is missing, slow (>5 s) or prints something else.
 fn detect_claude_cli_version() -> Option<String> {
-    let mut child = std::process::Command::new("claude")
+    let program = std::env::var(CLAUDE_CODE_BIN_ENV)
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or_else(|| "claude".to_string());
+    let mut child = std::process::Command::new(program)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -133,6 +173,13 @@ mod user_agent_tests {
         assert_eq!(parse_claude_version("command not found"), None);
         assert_eq!(parse_claude_version("2..1"), None);
         assert_eq!(parse_claude_version("v2.1.0"), None);
+    }
+
+    #[test]
+    fn user_agent_never_blocks_on_detection() {
+        let started = std::time::Instant::now();
+        let _ = claude_code_user_agent();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]

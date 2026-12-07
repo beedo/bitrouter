@@ -237,9 +237,16 @@ impl ClaudeCodeStore {
                 let existing = keychain::read_generic_password(service, Some(account))
                     .or_else(|| keychain::read_generic_password(service, None));
                 let bytes = updated_envelope_bytes(existing.as_deref().map(str::as_bytes), token)?;
-                // `to_vec_pretty` always emits valid UTF-8, so the lossy
-                // conversion is exact here.
-                let value = String::from_utf8_lossy(&bytes).into_owned();
+                // Store compact, single-line JSON as Claude Code does: a value
+                // with newlines comes back from `security -w` hex-encoded, which
+                // broke every later read of this item after the first refresh.
+                let compact = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .and_then(|value| serde_json::to_vec(&value))
+                    .map_err(|source| ImportError::Json {
+                        origin: format!("keychain:{service}"),
+                        source,
+                    })?;
+                let value = String::from_utf8_lossy(&compact).into_owned();
                 if keychain::write_generic_password(service, account, &value) {
                     Ok(())
                 } else {
