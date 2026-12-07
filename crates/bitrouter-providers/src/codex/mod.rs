@@ -357,6 +357,15 @@ impl AuthApplier for OpenAiCodexAuthApplier {
             reqwest::header::USER_AGENT,
             HeaderValue::from_static(headers::USER_AGENT),
         );
+        // The Codex CLI also sends its conversation id as `session_id` /
+        // `conversation_id` headers; the backend uses them for cache affinity.
+        if let Some(key) = body_prompt_cache_key(&request)
+            && let Ok(value) = HeaderValue::from_str(&key)
+        {
+            let headers_mut = request.headers_mut();
+            headers_mut.insert(HeaderName::from_static("session_id"), value.clone());
+            headers_mut.insert(HeaderName::from_static("conversation_id"), value);
+        }
         Ok(match Self::continuation_authority(&token) {
             Some(authority) => AppliedAuth::proven(request, authority),
             None => AppliedAuth::unproven(request),
@@ -492,6 +501,56 @@ fn shape_codex_responses_body(body: &mut serde_json::Value) {
     ensure_tool_names(obj);
     ensure_tool_descriptions(obj);
     move_tools_to_additional_input(obj);
+    ensure_prompt_cache_key(obj);
+}
+
+/// The `prompt_cache_key` of a buffered JSON request body, if any.
+fn body_prompt_cache_key(request: &reqwest::Request) -> Option<String> {
+    let bytes = request.body()?.as_bytes()?;
+    let body: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    body.get("prompt_cache_key")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Give every Codex request a stable per-conversation `prompt_cache_key`.
+///
+/// Without one the backend routes each request by a short prefix hash alone,
+/// so successive turns of one conversation often land on a machine without
+/// its cache (measured: ~23% cache reads on terra, ~11% on luna). The Codex
+/// CLI sends its conversation id here. Inbound clients on other wires (Chat
+/// Completions from Hermes) can't pass one through, because their extras
+/// don't cross protocols, so derive it from what a conversation keeps fixed:
+/// the instructions plus every input item up to and including the first user
+/// message (tools ride in `input` by now). A caller-supplied key wins.
+fn ensure_prompt_cache_key(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::Value;
+    use std::hash::{Hash, Hasher};
+    if obj
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    obj.get("instructions")
+        .map(Value::to_string)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    if let Some(Value::Array(items)) = obj.get("input") {
+        for item in items {
+            item.to_string().hash(&mut hasher);
+            if item.get("role").and_then(Value::as_str) == Some("user") {
+                break;
+            }
+        }
+    }
+    obj.insert(
+        "prompt_cache_key".to_string(),
+        Value::String(format!("bitrouter-{:016x}", hasher.finish())),
+    );
 }
 
 fn strip_codex_unsupported_fields(value: &mut serde_json::Value) {
@@ -1157,5 +1216,92 @@ mod tests {
         assert_eq!(moved_tools[1]["parameters"], serde_json::json!({}));
         assert!(moved_tools[1].get("name").is_none());
         assert_eq!(moved_tools[2]["name"], serde_json::json!("read_file"));
+    }
+
+    fn shaped(input: serde_json::Value, key: Option<&str>) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": "gpt-5.6-terra",
+            "instructions": "You are Hermes.",
+            "input": input,
+            "tools": [{"type": "function", "name": "read_file", "description": "read", "parameters": {}}],
+        });
+        if let Some(k) = key {
+            body["prompt_cache_key"] = serde_json::json!(k);
+        }
+        shape_codex_responses_body(&mut body);
+        body
+    }
+
+    fn user(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+    }
+
+    fn assistant(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+    }
+
+    #[test]
+    fn prompt_cache_key_is_stable_across_turns_of_one_conversation() {
+        let turn1 = shaped(serde_json::json!([user("fix the parser")]), None);
+        let turn3 = shaped(
+            serde_json::json!([user("fix the parser"), assistant("done"), user("now run the tests")]),
+            None,
+        );
+        let key = turn1["prompt_cache_key"].as_str().expect("key derived");
+        assert!(key.starts_with("bitrouter-"));
+        assert_eq!(turn1["prompt_cache_key"], turn3["prompt_cache_key"]);
+    }
+
+    #[test]
+    fn prompt_cache_key_differs_between_conversations() {
+        let a = shaped(serde_json::json!([user("fix the parser")]), None);
+        let b = shaped(serde_json::json!([user("write the release notes")]), None);
+        assert_ne!(a["prompt_cache_key"], b["prompt_cache_key"]);
+    }
+
+    #[test]
+    fn caller_prompt_cache_key_wins() {
+        let body = shaped(serde_json::json!([user("fix the parser")]), Some("codex-conv-123"));
+        assert_eq!(body["prompt_cache_key"], serde_json::json!("codex-conv-123"));
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_key_is_mirrored_into_session_headers() {
+        let path = tmp_store_path();
+        {
+            let mut store = CredentialStore::load(&path).unwrap();
+            store
+                .set(
+                    PROVIDER_ID,
+                    DEFAULT_LABEL,
+                    Credential::from_oauth_token(OAuthToken {
+                        access_token: make_jwt_with_account("acct-bitrouter"),
+                        expires_at: 0,
+                        refresh_token: Some("r".into()),
+                    }),
+                )
+                .unwrap();
+        }
+        let server = MockServer::start().await;
+        let applier = OpenAiCodexAuthApplier::with_client_and_endpoint(
+            &path,
+            reqwest::Client::new(),
+            "client-1",
+            format!("{}/oauth/token", server.uri()),
+        );
+        let body = shaped(serde_json::json!([user("fix the parser")]), None);
+        let key = body["prompt_cache_key"].as_str().unwrap().to_string();
+        let req = reqwest::Client::new()
+            .post("https://chatgpt.com/backend-api/codex/responses")
+            .json(&body)
+            .build()
+            .unwrap();
+        let authed = applier.apply(req, &codex_target(None)).await.unwrap();
+        for name in ["session_id", "conversation_id"] {
+            assert_eq!(
+                authed.headers().get(name).and_then(|v| v.to_str().ok()),
+                Some(key.as_str())
+            );
+        }
     }
 }

@@ -40,7 +40,7 @@ pub const LEGACY_CLAUDE_CODE_SYSTEM_PROMPT: &str =
 
 /// The `user-agent` Claude Code sends. The OAuth path mirrors it so the
 /// subscription endpoint sees a first-party-CLI-shaped request.
-pub const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.75";
+pub const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.337";
 
 /// The `x-app` value Claude Code sends on OAuth requests.
 pub const CLAUDE_CODE_X_APP: &str = "cli";
