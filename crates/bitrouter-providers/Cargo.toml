@@ -41,6 +41,7 @@ sha2 = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+uuid.workspace = true
 # Cross-platform OS keyring — reads the Antigravity `agy` session. Gated with
 # the rest of the interactive-login deps behind `pkce`.
 keyring = { workspace = true, optional = true }

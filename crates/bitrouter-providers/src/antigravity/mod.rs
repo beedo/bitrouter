@@ -41,13 +41,15 @@ use crate::oauth::refresh::{needs_refresh, refresh_with_client_secret};
 /// there is no separate `antigravity` provider.
 pub const PROVIDER_ID: &str = "google-ai";
 
-/// `User-Agent` version we present as. cloudcode-pa is lenient about the exact
-/// version, but the `antigravity/*` shape is what admits the request to the
-/// Antigravity model set. Matches the current `agy` release line.
-const AGY_VERSION: &str = "1.1.0";
+/// `agy` CLI version we present as (override with `BITROUTER_AGY_VERSION`).
+/// The Gemini 4 family (Neon / Hydrogen / Carbon) is only served to the current
+/// `antigravity/cli/*` client shape: the legacy `antigravity/1.1.0` UA plus the
+/// `pluginType: GEMINI` bootstrap get "Requested entity was not found" (404)
+/// for those models. Matches agy 1.5.30, captured 2026-12-12.
+const AGY_VERSION: &str = "1.5.30";
 
-/// `loadCodeAssist` request body — the minimal shape that returns the project.
-const LOAD_CODE_ASSIST_BODY: &str = r#"{"metadata":{"pluginType":"GEMINI"}}"#;
+/// `loadCodeAssist` request body — what `agy` sends to bootstrap the project.
+const LOAD_CODE_ASSIST_BODY: &str = r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#;
 
 /// `AuthApplier` for `provider_name == "antigravity"`.
 ///
@@ -232,7 +234,6 @@ impl AntigravityAuthApplier {
             .post(&url)
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
             .header(reqwest::header::USER_AGENT, user_agent())
-            .header("Client-Metadata", client_metadata())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(LOAD_CODE_ASSIST_BODY)
             .send()
@@ -288,16 +289,22 @@ fn refresh_to_bitrouter_error(e: AuthCodeError) -> BitrouterError {
     }
 }
 
-/// The `User-Agent` presented to cloudcode-pa: `antigravity/<ver> <goos>/<goarch>`.
-fn user_agent() -> String {
-    format!("antigravity/{AGY_VERSION} {}/{}", go_os(), go_arch())
+fn agy_version() -> String {
+    std::env::var("BITROUTER_AGY_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+        .unwrap_or_else(|| AGY_VERSION.to_string())
 }
 
-/// The `Client-Metadata` header identifying the (spoofed) first-party client.
-fn client_metadata() -> String {
+/// The `User-Agent` presented to cloudcode-pa, in the `agy` CLI's shape:
+/// `antigravity/cli/<ver> (aidev_client; os_type=<goos>; arch=<goarch>; auth_method=consumer)`.
+fn user_agent() -> String {
     format!(
-        r#"{{"ideType":"IDE_UNSPECIFIED","platform":"{}","pluginType":"GEMINI"}}"#,
-        go_platform()
+        "antigravity/cli/{} (aidev_client; os_type={}; arch={}; auth_method=consumer)",
+        agy_version(),
+        go_os(),
+        go_arch()
     )
 }
 
@@ -315,15 +322,6 @@ fn go_arch() -> &'static str {
         "aarch64" => "arm64",
         "x86_64" => "amd64",
         other => other,
-    }
-}
-
-/// cloudcode-pa `Client-Metadata.platform` value.
-fn go_platform() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "DARWIN",
-        "windows" => "WINDOWS",
-        _ => "LINUX",
     }
 }
 
@@ -352,11 +350,8 @@ impl AuthApplier for AntigravityAuthApplier {
             HeaderValue::from_str(&user_agent())
                 .map_err(|e| BitrouterError::internal(format!("invalid user-agent: {e}")))?,
         );
-        headers.insert(
-            HeaderName::from_static("client-metadata"),
-            HeaderValue::from_str(&client_metadata())
-                .map_err(|e| BitrouterError::internal(format!("invalid client-metadata: {e}")))?,
-        );
+        // `agy` sends no Client-Metadata header; drop any legacy one.
+        headers.remove(HeaderName::from_static("client-metadata"));
         Ok(request)
     }
 
@@ -377,7 +372,10 @@ impl AuthApplier for AntigravityAuthApplier {
         *body = serde_json::json!({
             "model": target.service_id,
             "project": project,
+            "requestId": format!("agent/{}", uuid::Uuid::new_v4()),
             "request": inner,
+            "userAgent": "antigravity",
+            "requestType": "agent",
         });
         Ok(())
     }
@@ -471,16 +469,55 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ua| ua.starts_with("antigravity/"))
         );
-        assert!(h.get("client-metadata").is_some());
+        assert!(h.get("client-metadata").is_none());
         assert!(h.get("x-goog-api-key").is_none());
+    }
+
+    #[tokio::test]
+    async fn prepare_body_wraps_in_agy_agent_envelope() {
+        let path = tmp_store_path();
+        {
+            let mut store = CredentialStore::load(&path).unwrap();
+            store
+                .set(
+                    PROVIDER_ID,
+                    DEFAULT_LABEL,
+                    Credential::from_oauth_token(OAuthToken {
+                        access_token: "ya29.test".into(),
+                        expires_at: 0,
+                        refresh_token: Some("1//r".into()),
+                    }),
+                )
+                .unwrap();
+        }
+        let applier = AntigravityAuthApplier::new(&path).unwrap();
+        // Pre-seed the project so no loadCodeAssist call is made.
+        applier
+            .project_cache
+            .lock()
+            .unwrap()
+            .insert(DEFAULT_LABEL.to_string(), "proj-1".to_string());
+        let mut body =
+            serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
+        applier.prepare_body(&mut body, &target()).await.unwrap();
+        assert_eq!(body["model"], "gemini-2.5-flash");
+        assert_eq!(body["project"], "proj-1");
+        assert_eq!(body["userAgent"], "antigravity");
+        assert_eq!(body["requestType"], "agent");
+        assert!(
+            body["requestId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("agent/"))
+        );
+        assert_eq!(body["request"]["contents"][0]["parts"][0]["text"], "hi");
     }
 
     #[test]
     fn user_agent_and_platform_are_well_formed() {
         let ua = user_agent();
-        assert!(ua.starts_with("antigravity/"));
-        assert!(ua.contains('/'));
-        let cm = client_metadata();
-        assert!(cm.contains("\"pluginType\":\"GEMINI\""));
+        assert!(ua.starts_with("antigravity/cli/"));
+        assert!(ua.contains("(aidev_client; os_type="));
+        assert!(ua.ends_with("auth_method=consumer)"));
+        assert!(LOAD_CODE_ASSIST_BODY.contains("\"ideType\":\"ANTIGRAVITY\""));
     }
 }
